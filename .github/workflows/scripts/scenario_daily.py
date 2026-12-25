@@ -94,26 +94,56 @@ D_PRIME_NOTE = ("D-prime (market-anchored-v2, ruling A-01): an Israel-Iran strik
 # event: Polymarket event slug or Kalshi event ticker; a dict keys a per-horizon event (ISO date -> id)
 # for venues that list one event per month. The market inside the event is chosen by horizon (H).
 # ---------------------------------------------------------------------------------------------------
+# Successor rule (2026-12-25): a new event replaces an old one only if its resolution text asks the same
+# question. An entry with no same-question successor has no key for the new horizon and states the gap in
+# `gap`: it is reported as unconfigured (a flag, never a silent drop). Do not fill a gap with a wider,
+# narrower or merely similar market without an operator ruling.
+# ---------------------------------------------------------------------------------------------------
+H_2026 = ("2026-10-31", "2026-11-30", "2026-12-31")
+H_2027 = ("2027-01-31", "2027-02-28", "2027-03-31")   # Feb has no contract yet except Israel-Iran: shown, not used
+
+
+def _by_horizon(old, new=None, new_horizons=H_2027):
+    """Per-horizon event ids: `old` for the 2026 horizons, `new` (if any) for the 2027 horizons."""
+    ids = {h: old for h in H_2026}
+    if new:
+        ids.update({h: new for h in new_horizons})
+    return ids
+
+
 REGISTRY = [
     dict(cls="A", venue="Polymarket", event="us-announces-end-of-iranian-blockade-byptptpt-20260713152715080"),
     dict(cls="A", venue="Polymarket", event="us-iran-hormuz-agreement-byptptpt-20260803235957575"),
-    dict(cls="A", venue="Polymarket", event="us-iran-final-nuclear-deal-by-20260621201254412"),
+    dict(cls="A", venue="Polymarket", event=_by_horizon("us-iran-final-nuclear-deal-by-20260621201254412"),
+         gap="US-Iran final nuclear deal: no successor; us-iran-nuclear-deal-byptptpt accepts any nuclear "
+             "instrument, not only the final deal under the June 14 memorandum"),
     dict(cls="A", venue="Kalshi", event="KXUSAIRANAGREEMENT-27"),
     dict(cls="A", venue="Polymarket", same_event="HORMUZ_NORMAL", event={
         "2026-10-31": "strait-of-hormuz-traffic-returns-to-normal-by-october-31-20260810151043583",
         "2026-11-30": "strait-of-hormuz-traffic-returns-to-normal-by-november-30-20260810151158765",
-        "2026-12-31": "strait-of-hormuz-traffic-returns-to-normal-by-december-31"}),
+        "2026-12-31": "strait-of-hormuz-traffic-returns-to-normal-by-december-31",
+        **{h: "strait-of-hormuz-traffic-returns-to-normal-byptptpt" for h in H_2027}}),
     dict(cls="A", venue="Kalshi", event="KXHORMUZNORM-26MAR17", same_event="HORMUZ_NORMAL"),
     dict(cls="D", venue="Polymarket", event="us-iran-ceasefire-continues-throughptptpt", invert=True,
          note="P(US strike on Iran) = 1 - P(ceasefire holds)", ended=D_OCCURRED),
-    dict(cls="D", venue="Polymarket", event="israel-x-iran-ceasefire-continues-throughptptpt-20260716224448963",
+    dict(cls="D", venue="Polymarket", event=_by_horizon(
+        "israel-x-iran-ceasefire-continues-throughptptpt-20260716224448963",
+        "israel-x-iran-ceasefire-continues-throughptptpt-20261126"),
          invert=True, note="P(Israel/Iran strike) = 1 - P(ceasefire holds)"),
-    dict(cls="D", venue="Polymarket", event="kharg-island-no-longer-under-iranian-control-by-march-31"),
-    dict(cls="D", venue="Polymarket", event="saudi-arabia-military-action-against-iran-by-20260916"),
-    dict(cls="D", venue="Polymarket", event="will-the-us-invade-iran-before-2027"),
-    dict(cls="D", venue="Polymarket", event="israel-ground-operation-in-iran-confirmed-by"),
-    dict(cls="C", venue="Polymarket", event="bab-el-mandeb-strait-effectively-closed-by"),
-    dict(cls="E", venue="Polymarket", event="will-iran-target-united-arab-emirates-byptptpt-20260907"),
+    dict(cls="D", venue="Polymarket", event=_by_horizon("kharg-island-no-longer-under-iranian-control-by-march-31"),
+         gap="loss of Iranian control of Kharg: no successor; the listed four-island market is a wider question"),
+    dict(cls="D", venue="Polymarket", event=_by_horizon("saudi-arabia-military-action-against-iran-by-20260916"),
+         gap="Saudi military action against Iran: no successor listed"),
+    dict(cls="D", venue="Polymarket", event=_by_horizon("will-the-us-invade-iran-before-2027"),
+         gap="US invasion of Iran: no successor; will-the-us-invade-iran-byptptpt needs control established and "
+             "48 hours on the ground, the old market only an offensive intended to establish control"),
+    dict(cls="D", venue="Polymarket", event=_by_horizon("israel-ground-operation-in-iran-confirmed-by"),
+         gap="Israeli ground operation in Iran: no successor listed"),
+    dict(cls="C", venue="Polymarket", event=_by_horizon("bab-el-mandeb-strait-effectively-closed-by",
+                                                        "bab-el-mandeb-strait-effectively-closed-by-20261113")),
+    dict(cls="E", venue="Polymarket", event=_by_horizon(
+        "will-iran-target-united-arab-emirates-byptptpt-20260907",
+        "will-iran-target-the-united-arab-emirates-byptptpt-20261127", ("2027-01-31",))),
 ]
 
 
@@ -199,6 +229,11 @@ def event_for(entry, horizon):
     return ev.get(horizon.isoformat()) if isinstance(ev, dict) else ev
 
 
+def unconfigured_reason(entry, horizon):
+    gap = f" ({entry['gap']})" if entry.get("gap") else ""
+    return f"registry has no {entry['venue']} event configured for horizon {horizon}{gap}"
+
+
 def evidence_rel(venue, event):
     return f"ev/{event}.json" if venue == "Polymarket" else f"other/k_{event}.json"
 
@@ -231,7 +266,7 @@ def fetch_evidence(out_dir, now=None):
         event = event_for(entry, horizon)
         if event is None:
             unconfigured.append({"cls": entry["cls"], "venue": entry["venue"],
-                                 "reason": f"registry has no {entry['venue']} event configured for horizon {horizon}"})
+                                 "reason": unconfigured_reason(entry, horizon)})
             continue
         rel = evidence_rel(entry["venue"], event)
         if rel in files:
@@ -344,7 +379,7 @@ def load_readings(evidence_dir, horizon, read_at_override=None):
         event = event_for(entry, horizon)
         if event is None:
             out.append(dict(missing="unconfigured", cls=cls, venue=venue, ended=entry.get("ended"),
-                            reason=f"{cls}: registry has no {venue} event configured for horizon {horizon}"))
+                            reason=f"{cls}: {unconfigured_reason(entry, horizon)}"))
             continue
         rel = evidence_rel(venue, event)
         path = os.path.join(evidence_dir, rel)
