@@ -198,6 +198,124 @@ class V2EndedLink(unittest.TestCase):
         self.assertEqual(ended, ["us-iran-ceasefire-continues-throughptptpt"])
 
 
+class JanuaryHorizonRegistry(unittest.TestCase):
+    """Horizon 2027-01-31 (from 18 Dec 2026): same-question successors are read, gaps are flagged."""
+    H = dt.date(2027, 1, 31)
+    ISRAEL = "israel-x-iran-ceasefire-continues-throughptptpt-20261126"
+    HORMUZ = "strait-of-hormuz-traffic-returns-to-normal-byptptpt"
+    BAB = "bab-el-mandeb-strait-effectively-closed-by-20261113"
+    UAE = "will-iran-target-the-united-arab-emirates-byptptpt-20261127"
+    BLOCKADE = "us-announces-end-of-iranian-blockade-byptptpt-20260713152715080"
+
+    def events(self, horizon):
+        return [ev for ev in (sd.event_for(e, horizon) for e in sd.REGISTRY) if ev]
+
+    def evidence(self, quotes, horizon=None):
+        """Snapshot dir with one contract per event: {slug: (question, endDate, bid, ask, liq, vol)}."""
+        horizon = horizon or self.H
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        for sub in ("ev", "other"):
+            os.makedirs(os.path.join(tmp, sub))
+        files = {}
+        for e in sd.REGISTRY:
+            event = sd.event_for(e, horizon)
+            if event is None:
+                continue
+            rel = sd.evidence_rel(e["venue"], event)
+            if e["venue"] == "Kalshi":      # active contract after the horizon: displayed, not used
+                body = {"event": {"markets": [{"ticker": event, "title": event, "status": "active",
+                        "close_time": "2027-07-01T14:00:00Z", "yes_bid_dollars": "0.10", "yes_ask_dollars": "0.11",
+                        "open_interest_fp": "50000", "volume_fp": "50000"}]}}
+            else:
+                q = quotes.get(event)
+                body = [{"markets": [] if q is None else [dict(
+                    question=q[0], endDate=q[1], bestBid=q[2], bestAsk=q[3], liquidity=q[4], volume=q[5],
+                    closed=False)]}]
+            with open(os.path.join(tmp, rel), "w") as f:
+                json.dump(body, f)
+            files[rel] = {"read_at": "2026-12-25T06:00:00Z"}
+        with open(os.path.join(tmp, "manifest.json"), "w") as f:
+            json.dump({"files": files}, f)
+        return tmp
+
+    def quotes(self):
+        end = "2027-02-01T04:59:00Z"
+        return {
+            self.BLOCKADE: ("US announces end of Iranian blockade by January 31, 2027?", end, 0.09, 0.10, 50000, 50000),
+            "us-iran-hormuz-agreement-byptptpt-20260803235957575":
+                ("US-Iran Hormuz Agreement by January 31, 2027?", end, 0.05, 0.06, 50000, 50000),
+            self.HORMUZ: ("Strait of Hormuz traffic returns to normal by January 31, 2027?", end, 0.02, 0.03, 50000, 50000),
+            self.ISRAEL: ("Israel x Iran ceasefire continues through January 31, 2027?", end, 0.82, 0.83, 50000, 50000),
+            self.BAB: ("Bab el-Mandeb Strait effectively closed by January 31, 2027?", end, 0.03, 0.05, 50000, 50000),
+            self.UAE: ("Will Iran target the United Arab Emirates by January 31, 2027?", end, 0.14, 0.16, 50000, 50000)}
+
+    def test_2026_horizons_keep_their_events(self):
+        for h in (dt.date(2026, 10, 31), dt.date(2026, 11, 30), dt.date(2026, 12, 31)):
+            ev = self.events(h)
+            self.assertEqual(len(ev), len(sd.REGISTRY))
+            for slug in ("us-iran-final-nuclear-deal-by-20260621201254412",
+                         "israel-x-iran-ceasefire-continues-throughptptpt-20260716224448963",
+                         "kharg-island-no-longer-under-iranian-control-by-march-31",
+                         "saudi-arabia-military-action-against-iran-by-20260916",
+                         "will-the-us-invade-iran-before-2027", "israel-ground-operation-in-iran-confirmed-by",
+                         "bab-el-mandeb-strait-effectively-closed-by",
+                         "will-iran-target-united-arab-emirates-byptptpt-20260907"):
+                self.assertIn(slug, ev)
+
+    def test_january_uses_only_same_question_successors(self):
+        ev = self.events(self.H)
+        for slug in (self.ISRAEL, self.HORMUZ, self.BAB, self.UAE):
+            self.assertIn(slug, ev)
+        for slug in ("will-the-us-invade-iran-byptptpt", "us-iran-nuclear-deal-byptptpt",
+                     "us-iran-effective-ceasefire-continues-throughptptpt-20261130",
+                     "farsi-hengam-hormuz-or-kharg-island-no-longer-under-iranian-control-byptptpt-20261201"):
+            self.assertNotIn(slug, ev)
+
+    def test_january_computes_from_successors_and_flags_each_gap(self):
+        r = sd.compute(sd.load_readings(self.evidence(self.quotes()), self.H), self.H, 301)
+        self.assertEqual(r["verdict"], "PUBLISH_WITH_FLAG")
+        self.assertAlmostEqual(r["raw_percent"]["A"], 9.5)
+        self.assertAlmostEqual(r["raw_percent"]["C"], 4.0)
+        self.assertAlmostEqual(r["raw_percent"]["D"], 17.5)     # 1 - P(ceasefire holds)
+        self.assertEqual(r["scenario_e"], 15)
+        for text in ("Kharg", "Saudi military action", "US invasion", "Israeli ground operation", "final nuclear deal"):
+            self.assertEqual(len([f for f in r["flags"] if "no Polymarket event configured" in f and text in f]), 1, text)
+
+    def test_successor_below_floor_is_excluded_not_rescued(self):
+        q = self.quotes()
+        q[self.BAB] = (*q[self.BAB][:2], 0.009, 0.07, 3129, 6440)
+        q[self.UAE] = (*q[self.UAE][:2], 0.14, 0.19, 2990, 18421)
+        r = sd.compute(sd.load_readings(self.evidence(q), self.H), self.H, 301)
+        self.assertEqual(r["scenario_c"], 0)
+        self.assertIsNone(r["scenario_e"])
+
+    def test_without_the_israel_iran_market_d_still_freezes(self):
+        q = self.quotes()
+        q[self.ISRAEL] = (*q[self.ISRAEL][:2], 0.70, 0.90, 50000, 50000)      # spread floor
+        r = sd.compute(sd.load_readings(self.evidence(q), self.H), self.H, 301)
+        self.assertEqual(r["verdict"], "KEEP_FROZEN")
+
+    def test_configured_successor_with_no_contract_still_freezes(self):
+        q = self.quotes()
+        del q[self.HORMUZ]
+        r = sd.compute(sd.load_readings(self.evidence(q), self.H), self.H, 301)
+        self.assertEqual(r["verdict"], "KEEP_FROZEN")
+
+    def test_february_roll_shows_later_contract_without_using_it(self):
+        feb = dt.date(2027, 2, 28)
+        self.assertEqual(sd.next_roll(self.H), (dt.date(2027, 1, 18), feb))
+        q = {k: (v[0].replace("January 31", "February 28"), "2027-03-01T04:59:00Z", *v[2:])
+             for k, v in self.quotes().items() if k != self.UAE}
+        for slug in (self.HORMUZ, self.BAB):         # only a March contract is listed
+            q[slug] = (q[slug][0].replace("February 28", "March 31"), "2027-04-01T03:59:00Z", *q[slug][2:])
+        r = sd.compute(sd.load_readings(self.evidence(q, feb), feb), feb, 325)
+        self.assertEqual(r["verdict"], "PUBLISH_WITH_FLAG")
+        self.assertEqual(r["scenario_c"], 0)
+        self.assertAlmostEqual(r["raw_percent"]["D"], 17.5)
+        self.assertTrue(all(not i["used"] for i in r["inputs"] if "March 31" in i["question"]))
+
+
 class Rounding(unittest.TestCase):
     def H(self, a, b, c, d):
         ints, _ = sd.hamilton({"A": Decimal(a), "B": Decimal(b), "C": Decimal(c), "D": Decimal(d)})
